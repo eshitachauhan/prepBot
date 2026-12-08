@@ -1,0 +1,12 @@
+# One URL per line. Lines starting with # are ignored.
+#
+# Good sources: pages that are plain HTML articles (the text is visible when you
+# "View page source"), and whose terms allow automated reading.
+# Avoid: sites that need a login or load their content with JavaScript
+# (LeetCode, Glassdoor, LinkedIn), and any site whose terms forbid scraping.
+# Check each site's terms of use and robots.txt before adding it.
+#
+# Wikipedia is a safe starter set (free licence, scrape-friendly):
+https://en.wikipedia.org/wiki/Deadlock_(computer_science)
+https://en.wikipedia.org/wiki/Database_normalization
+https://en.wikipedia.org/wiki/Binary_search_algorithm

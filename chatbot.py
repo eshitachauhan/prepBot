@@ -17,6 +17,9 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
+#imports for RAG
+import chromadb
+from ingest import DB_PATH, COLLECTION_NAME, get_embedding_function
 
 #LODING MODELS AND DATA 
 model = pickle.load(open('model.pkl', 'rb'))
@@ -48,7 +51,8 @@ CS fundamentals (OS, DBMS, CN, OOPs) and company-specific prep.
 Be clear, practical and reasonably concise. Use short examples where they help.
 If the student writes in Hinglish or makes typos, understand them and reply in
 simple English. If a question is unrelated to placements or studies, politely
-steer back to placement prep."""
+steer back to placement prep.
+Answer directly. Do not greet or introduce yourself unless the student greets you first."""
 
 gemini_client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
@@ -59,6 +63,47 @@ chat_session = gemini_client.chats.create(
 )
 
 SMALL_TALK_TAGS = {"greeting", "small_talk", "goodbye"} #ONLY intents answered by the old system
+
+
+# NEW (RAG): connect to the ChromaDB knowledge base built by ingest.py
+TOP_K = 3                  # how many chunks to fetch per question
+RAG_DISTANCE_CUTOFF = 0.6  # chunks with distance above this are treated as "not relevant"
+                           # (lower distance = closer match). Tune after testing.
+
+chroma_client = chromadb.PersistentClient(path=DB_PATH)
+collection = chroma_client.get_collection(
+    name=COLLECTION_NAME,
+    embedding_function=get_embedding_function(),
+)
+def retrieve_chunks(query):
+    """Search ChromaDB and return only the chunks close enough to be relevant."""
+    results = collection.query(query_texts=[query], n_results=TOP_K)
+    chunks = []
+    for doc, meta, dist in zip(
+        results["documents"][0],
+        results["metadatas"][0],
+        results["distances"][0],
+    ):
+        print(f"[DEBUG] Retrieved {meta['source']} chunk {meta['chunk']} | distance {dist:.2f}")
+        if dist <= RAG_DISTANCE_CUTOFF:
+            chunks.append({"text": doc, "source": meta["source"]})
+    return chunks
+
+def build_rag_prompt(question, chunks):
+    """Augment step: put the retrieved chunks and the question into one prompt."""
+    context = "\n\n".join(
+        f"[{i}] (source: {c['source']})\n{c['text']}" for i, c in enumerate(chunks, start=1)
+    )
+    return (
+    "Answer the student's question using the context below from PrepBot's "
+    "knowledge base. Treat everything in the context as coming from the "
+    "knowledge base. Only if you add something that is NOT in the context, "
+    "mark that part as general advice.\n\n"
+    f"Context:\n{context}\n\n"
+    f"Question: {question}"
+)
+
+
 
 def preprocess(text):
     doc = nlp(text.lower())
@@ -118,6 +163,11 @@ def canned_reply(tag):
 
 def get_response(user_input):
 
+    # NEW: empty input would be sent to Gemini as an empty message and crash the request
+    if not isinstance(user_input, str) or not user_input.strip():
+        return "Please type a question and I'll help."
+    print(f"[DEBUG] Query: {user_input!r}")
+    
     #OLD HARDCODED FOLLOW UP HANDLING REPLACED BY CHAT SESSION
 
     # followup_phrases = ["tell me more", "more", "what next", "and then", "continue", "go on"]
@@ -154,13 +204,27 @@ def get_response(user_input):
         conversation_context["last_intent"] = prediction
         return canned_reply(prediction)
 
-    # NEW everything else to gemini
-    print("[DEBUG] Sending to Gemini")
+    # NEW (RAG): everything else goes through retrieval, then Gemini
     try:
-        reply = chat_session.send_message(user_input)
-        return reply.text or "Hmm, I couldnt come up with an answer. Try replhrasing?"
+        chunks = retrieve_chunks(user_input)          # R: Retrieve
+
+        if chunks:
+            print(f"[DEBUG] RAG mode: {len(chunks)} relevant chunk(s) found")
+            prompt = build_rag_prompt(user_input, chunks)   # A: Augment
+            sources = sorted({c["source"] for c in chunks})
+        else:
+            print("[DEBUG] No relevant chunks, Gemini answers from general knowledge")
+            prompt = user_input
+            sources = []
+
+        reply = chat_session.send_message(prompt)     # G: Generate
+        answer = reply.text or "Hmm, I couldn't come up with an answer. Try rephrasing?"
+        if sources:
+            answer += f"\n\n(Sources: {', '.join(sources)})"
+        return answer
     except Exception as e:
         print(f"[DEBUG] Gemini error: {e}")
+        # Safety net: if the API fails (rate limit, no internet), fall back to the old behaviour
         if confidence >= 0.6:
             conversation_context["last_intent"] = prediction
             return canned_reply(prediction)
